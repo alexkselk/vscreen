@@ -1,4 +1,5 @@
 #include <windows.h>
+#include "VddControl.h"
 #include <d3d11.h>
 #include <dxgi1_2.h>
 #include <d3dcompiler.h>
@@ -6,6 +7,11 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstring>
+#include <cwchar>
+#include <future>
+#include <limits>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -15,35 +21,53 @@ using Microsoft::WRL::ComPtr;
 constexpr UINT MENU_MONITOR = 1000;
 constexpr UINT MENU_EXIT = 2000;
 constexpr UINT MENU_RESTART = 2001;
+constexpr UINT MENU_REFRESH = 2002;
+constexpr UINT MENU_VDD_PING = 2003;
+constexpr UINT MENU_VDD_ADD = 2004;
+constexpr UINT MENU_VDD_REMOVE = 2005;
+
+constexpr UINT NO_MONITOR =
+    (std::numeric_limits<UINT>::max)();
+
 constexpr UINT TIMER_RENDER = 1;
+
+struct DxError
+{
+    HRESULT code;
+};
 
 void Check(HRESULT hr)
 {
     if (FAILED(hr))
-    {
-        wchar_t message[128]{};
-        swprintf_s(
-            message,
-            L"DirectX error: 0x%08lX",
-            static_cast<unsigned long>(hr)
-        );
+        throw DxError{hr};
+}
 
-        MessageBoxW(
-            nullptr,
-            message,
-            L"vscreen",
-            MB_OK | MB_ICONERROR
-        );
+void ShowDxError(HWND window, HRESULT hr)
+{
+    wchar_t message[128]{};
 
-        throw std::runtime_error("DirectX error");
-    }
+    swprintf_s(
+        message,
+        L"DirectX error: 0x%08lX",
+        static_cast<unsigned long>(hr)
+    );
+
+    MessageBoxW(
+        window,
+        message,
+        L"vscreen",
+        MB_OK | MB_ICONERROR
+    );
 }
 
 struct Monitor
 {
     ComPtr<IDXGIAdapter1> adapter;
     ComPtr<IDXGIOutput> output;
+
     DXGI_OUTPUT_DESC desc{};
+
+    bool isVirtual = false;
 };
 
 class Application
@@ -71,7 +95,18 @@ public:
     UINT sourceWidth = 0;
     UINT sourceHeight = 0;
 
-    UINT selectedMonitor = 0;
+    UINT selectedMonitor = NO_MONITOR;
+
+    std::optional<unsigned> virtualCount;
+    std::future<vdd::Result> vddWork;
+
+    std::wstring status = L"Select a monitor";
+
+    bool topologyPending = false;
+    bool vddChangesTopology = false;
+
+    std::chrono::steady_clock::time_point topologyChanged{};
+
     UINT frameCount = 0;
 
     double fps = 0.0;
@@ -90,7 +125,7 @@ public:
             IID_PPV_ARGS(factory.ReleaseAndGetAddressOf())
         ));
 
-        for (UINT a = 0; ; ++a)
+        for (UINT a = 0;; ++a)
         {
             ComPtr<IDXGIAdapter1> adapter;
 
@@ -104,7 +139,7 @@ public:
 
             Check(hr);
 
-            for (UINT o = 0; ; ++o)
+            for (UINT o = 0;; ++o)
             {
                 ComPtr<IDXGIOutput> output;
 
@@ -119,15 +154,40 @@ public:
                 Check(hr);
 
                 DXGI_OUTPUT_DESC desc{};
+
                 Check(output->GetDesc(&desc));
 
                 if (!desc.AttachedToDesktop)
                     continue;
 
                 Monitor monitor;
+
                 monitor.adapter = adapter;
                 monitor.output = output;
                 monitor.desc = desc;
+
+                // Identify MTT virtual monitors by device ID.
+
+                for (DWORD m = 0;; ++m)
+                {
+                    DISPLAY_DEVICEW child{};
+                    child.cb = sizeof(child);
+
+                    if (!EnumDisplayDevicesW(
+                            desc.DeviceName,
+                            m,
+                            &child,
+                            EDD_GET_DEVICE_INTERFACE_NAME))
+                    {
+                        break;
+                    }
+
+                    if (vdd::IsVirtualMonitor(child.DeviceID))
+                    {
+                        monitor.isVirtual = true;
+                        break;
+                    }
+                }
 
                 monitors.push_back(monitor);
             }
@@ -139,7 +199,10 @@ public:
         HMENU menu = CreateMenu();
         HMENU monitorMenu = CreatePopupMenu();
 
-        for (UINT i = 0; i < monitors.size(); ++i)
+        for (UINT i = 0;
+             i < monitors.size() &&
+             i < MENU_EXIT - MENU_MONITOR;
+             ++i)
         {
             const auto& d = monitors[i].desc;
 
@@ -152,7 +215,10 @@ public:
                 d.DesktopCoordinates.top;
 
             std::wstring name =
-                std::wstring(d.DeviceName) +
+                std::wstring(
+                    monitors[i].isVirtual ? L"[VDD] " : L""
+                ) +
+                d.DeviceName +
                 L" (" +
                 std::to_wstring(width) +
                 L" x " +
@@ -161,7 +227,8 @@ public:
 
             AppendMenuW(
                 monitorMenu,
-                MF_STRING,
+                MF_STRING |
+                    (i == selectedMonitor ? MF_CHECKED : 0),
                 MENU_MONITOR + i,
                 name.c_str()
             );
@@ -169,14 +236,93 @@ public:
 
         AppendMenuW(
             menu,
-            MF_POPUP,
+            MF_POPUP |
+                (vddWork.valid() ? MF_GRAYED : MF_ENABLED),
             reinterpret_cast<UINT_PTR>(monitorMenu),
             L"Monitor"
         );
 
+        HMENU vddMenu = CreatePopupMenu();
+
+        const bool busy = vddWork.valid();
+
+        const unsigned count =
+            virtualCount.value_or(0);
+
+        const UINT addFlags =
+            busy ||
+            !virtualCount ||
+            count >= vdd::MaxDisplays
+                ? MF_GRAYED
+                : MF_ENABLED;
+
+        const UINT removeFlags =
+            busy ||
+            !virtualCount ||
+            count <= vdd::MinDisplays
+                ? MF_GRAYED
+                : MF_ENABLED;
+
+        std::wstring vddTitle = L"VDD";
+
+        if (virtualCount)
+        {
+            vddTitle +=
+                L" (" +
+                std::to_wstring(count) +
+                L")";
+        }
+
+        AppendMenuW(
+            vddMenu,
+            MF_STRING | addFlags,
+            MENU_VDD_ADD,
+            L"Add virtual monitor"
+        );
+
+        AppendMenuW(
+            vddMenu,
+            MF_STRING | removeFlags,
+            MENU_VDD_REMOVE,
+            L"Remove virtual monitor"
+        );
+
+        AppendMenuW(
+            vddMenu,
+            MF_SEPARATOR,
+            0,
+            nullptr
+        );
+
+        AppendMenuW(
+            vddMenu,
+            MF_STRING |
+                (busy ? MF_GRAYED : MF_ENABLED),
+            MENU_VDD_PING,
+            L"Test connection"
+        );
+
         AppendMenuW(
             menu,
-            MF_STRING,
+            MF_POPUP,
+            reinterpret_cast<UINT_PTR>(vddMenu),
+            vddTitle.c_str()
+        );
+
+        AppendMenuW(
+            menu,
+            MF_STRING |
+                (busy ? MF_GRAYED : MF_ENABLED),
+            MENU_REFRESH,
+            L"Refresh monitors"
+        );
+
+        AppendMenuW(
+            menu,
+            MF_STRING |
+                (busy || selectedMonitor == NO_MONITOR
+                    ? MF_GRAYED
+                    : MF_ENABLED),
             MENU_RESTART,
             L"Restart capture"
         );
@@ -410,16 +556,19 @@ public:
 
         frameCount = 0;
         fps = 0.0;
+
         fpsStart = std::chrono::steady_clock::now();
 
         ready = true;
+        status.clear();
 
+        CreateMenuBar();
         UpdateTitle();
     }
 
     void UpdateTitle()
     {
-        std::wstring title = L"vscreen 0.1";
+        std::wstring title = L"vscreen 0.2";
 
         if (selectedMonitor < monitors.size())
         {
@@ -435,19 +584,165 @@ public:
             title += std::to_wstring(sourceHeight);
         }
 
-        title += L" | ";
-        title += std::to_wstring(static_cast<int>(fps));
-        title += L" capture FPS";
+        if (ready)
+        {
+            title += L" | ";
+            title += std::to_wstring(static_cast<int>(fps));
+            title += L" capture FPS";
+        }
 
         if (captureLost)
-            title += L" | Capture lost - restart required";
+        {
+            title += L" | Capture lost - select monitor again";
+        }
 
-        SetWindowTextW(window, title.c_str());
+        if (!status.empty())
+        {
+            title += L" | " + status;
+        }
+
+        SetWindowTextW(
+            window,
+            title.c_str()
+        );
+    }
+
+    void RefreshDisplays()
+    {
+        // Monitor indices can change when topology changes.
+        // Never silently switch to another monitor.
+
+        ReleaseGraphics();
+
+        selectedMonitor = NO_MONITOR;
+        captureLost = false;
+        topologyPending = false;
+
+        EnumerateMonitors();
+
+        try
+        {
+            virtualCount = vdd::CountPresent();
+        }
+        catch (const std::exception&)
+        {
+            virtualCount.reset();
+        }
+
+        CreateMenuBar();
+        UpdateTitle();
+
+        InvalidateRect(
+            window,
+            nullptr,
+            TRUE
+        );
+    }
+
+    void BeginVddWork(std::optional<unsigned> count)
+    {
+        if (vddWork.valid())
+            return;
+
+        if (count)
+        {
+            ReleaseGraphics();
+
+            selectedMonitor = NO_MONITOR;
+            captureLost = false;
+        }
+
+        status = count
+            ? L"Changing virtual monitor count..."
+            : L"Checking VDD...";
+
+        const unsigned expected =
+            virtualCount.value_or(0);
+
+        vddWork = std::async(
+            std::launch::async,
+            [count, expected]() -> vdd::Result
+            {
+                try
+                {
+                    return count
+                        ? vdd::SetDisplayCount(expected, *count)
+                        : vdd::Ping();
+                }
+                catch (const std::exception&)
+                {
+                    return {
+                        false,
+                        L"VDD operation failed; "
+                        L"verify current topology"
+                    };
+                }
+            }
+        );
+
+        vddChangesTopology = count.has_value();
+
+        CreateMenuBar();
+        UpdateTitle();
+    }
+
+    void Tick()
+    {
+        using namespace std::chrono_literals;
+
+        if (vddWork.valid() &&
+            vddWork.wait_for(0ms) == std::future_status::ready)
+        {
+            const vdd::Result result = vddWork.get();
+
+            status = result.message;
+
+            if (vddChangesTopology || topologyPending)
+            {
+                RefreshDisplays();
+            }
+            else
+            {
+                CreateMenuBar();
+                UpdateTitle();
+            }
+
+            if (!result.ok)
+            {
+                MessageBoxW(
+                    window,
+                    result.message.c_str(),
+                    L"vscreen",
+                    MB_OK | MB_ICONWARNING
+                );
+            }
+        }
+
+        if (vddWork.valid() && vddChangesTopology)
+            return;
+
+        if (topologyPending)
+        {
+            if (!vddWork.valid() &&
+                std::chrono::steady_clock::now() -
+                    topologyChanged >= 500ms)
+            {
+                status =
+                    L"Topology changed - select a monitor";
+
+                RefreshDisplays();
+            }
+
+            return;
+        }
+
+        Render();
     }
 
     void CaptureFrame()
     {
         DXGI_OUTDUPL_FRAME_INFO frameInfo{};
+
         ComPtr<IDXGIResource> resource;
 
         HRESULT hr = duplication->AcquireNextFrame(
@@ -463,14 +758,14 @@ public:
         {
             ready = false;
             captureLost = true;
+
             UpdateTitle();
+
             return;
         }
 
         Check(hr);
 
-        // Always release the acquired frame,
-        // including when an exception occurs.
         struct FrameGuard
         {
             IDXGIOutputDuplication* duplication;
@@ -486,6 +781,7 @@ public:
         Check(resource.As(&frame));
 
         D3D11_TEXTURE2D_DESC desc{};
+
         frame->GetDesc(&desc);
 
         if (!capturedTexture ||
@@ -534,10 +830,11 @@ public:
 
     void Render()
     {
-        if (!ready)
+        if (!ready || IsIconic(window))
             return;
 
         RECT rect{};
+
         GetClientRect(window, &rect);
 
         const float width =
@@ -555,7 +852,10 @@ public:
             return;
 
         const float background[4] = {
-            0.025f, 0.025f, 0.025f, 1.0f
+            0.025f,
+            0.025f,
+            0.025f,
+            1.0f
         };
 
         context->ClearRenderTargetView(
@@ -586,7 +886,10 @@ public:
             viewport.MinDepth = 0.0f;
             viewport.MaxDepth = 1.0f;
 
-            context->RSSetViewports(1, &viewport);
+            context->RSSetViewports(
+                1,
+                &viewport
+            );
 
             ID3D11RenderTargetView* target =
                 renderTarget.Get();
@@ -660,6 +963,7 @@ public:
             return;
 
         RECT rect{};
+
         GetClientRect(window, &rect);
 
         if (rect.right <= 0 || rect.bottom <= 0)
@@ -704,7 +1008,53 @@ LRESULT CALLBACK WindowProc(
 
             if (command == MENU_EXIT)
             {
-                DestroyWindow(hwnd);
+                SendMessageW(hwnd, WM_CLOSE, 0, 0);
+                return 0;
+            }
+
+            if (app.vddWork.valid())
+                return 0;
+
+            if (app.topologyPending &&
+                command != MENU_REFRESH)
+            {
+                return 0;
+            }
+
+            if (command == MENU_REFRESH)
+            {
+                app.status = L"Select a monitor";
+                app.RefreshDisplays();
+
+                return 0;
+            }
+
+            if (command == MENU_VDD_PING)
+            {
+                app.BeginVddWork(std::nullopt);
+                return 0;
+            }
+
+            if (command == MENU_VDD_ADD ||
+                command == MENU_VDD_REMOVE)
+            {
+                if (!app.virtualCount)
+                    return 0;
+
+                const unsigned count =
+                    *app.virtualCount;
+
+                if (command == MENU_VDD_ADD &&
+                    count < vdd::MaxDisplays)
+                {
+                    app.BeginVddWork(count + 1);
+                }
+                else if (command == MENU_VDD_REMOVE &&
+                         count > vdd::MinDisplays)
+                {
+                    app.BeginVddWork(count - 1);
+                }
+
                 return 0;
             }
 
@@ -715,9 +1065,13 @@ LRESULT CALLBACK WindowProc(
             }
 
             if (command >= MENU_MONITOR &&
+                command < MENU_EXIT &&
                 command < MENU_MONITOR + app.monitors.size())
             {
-                app.StartCapture(command - MENU_MONITOR);
+                app.StartCapture(
+                    command - MENU_MONITOR
+                );
+
                 return 0;
             }
 
@@ -726,31 +1080,76 @@ LRESULT CALLBACK WindowProc(
 
         case WM_TIMER:
             if (wParam == TIMER_RENDER)
-                app.Render();
+                app.Tick();
 
             return 0;
 
         case WM_SIZE:
-            if (wParam != SIZE_MINIMIZED)
+            if (wParam != SIZE_MINIMIZED &&
+                !app.topologyPending)
+            {
                 app.Resize();
+            }
+
+            return 0;
+
+        case WM_DISPLAYCHANGE:
+            app.topologyPending = true;
+
+            app.topologyChanged =
+                std::chrono::steady_clock::now();
+
+            return 0;
+
+        case WM_CLOSE:
+            if (app.vddWork.valid())
+            {
+                MessageBoxW(
+                    hwnd,
+                    L"Wait for the VDD operation to finish.",
+                    L"vscreen",
+                    MB_OK | MB_ICONINFORMATION
+                );
+
+                return 0;
+            }
+
+            DestroyWindow(hwnd);
 
             return 0;
 
         case WM_DESTROY:
             KillTimer(hwnd, TIMER_RENDER);
+
             app.ReleaseGraphics();
+
             PostQuitMessage(0);
+
             return 0;
         }
+    }
+    catch (const DxError& error)
+    {
+        app.ReleaseGraphics();
+
+        app.status =
+            L"Capture stopped - refresh or select monitor";
+
+        app.CreateMenuBar();
+        app.UpdateTitle();
+
+        ShowDxError(hwnd, error.code);
+
+        return 0;
     }
     catch (const std::exception&)
     {
         app.ReleaseGraphics();
 
-        SetWindowTextW(
-            hwnd,
-            L"vscreen | Capture stopped"
-        );
+        app.status =
+            L"Operation failed - refresh monitors";
+
+        app.UpdateTitle();
 
         return 0;
     }
@@ -772,26 +1171,23 @@ int WINAPI wWinMain(
 {
     try
     {
-        app.EnumerateMonitors();
-
-        if (app.monitors.empty())
-        {
-            MessageBoxW(
-                nullptr,
-                L"No desktop monitors found.",
-                L"vscreen",
-                MB_OK | MB_ICONERROR
-            );
-
-            return 1;
-        }
+        SetProcessDpiAwarenessContext(
+            DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
+        );
 
         WNDCLASSW wc{};
 
         wc.lpfnWndProc = WindowProc;
         wc.hInstance = instance;
         wc.lpszClassName = L"VScreenWindow";
-        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+
+        wc.hCursor =
+            LoadCursorW(nullptr, IDC_ARROW);
+
+        wc.hbrBackground =
+            reinterpret_cast<HBRUSH>(
+                GetStockObject(BLACK_BRUSH)
+            );
 
         if (!RegisterClassW(&wc))
             return 1;
@@ -799,7 +1195,7 @@ int WINAPI wWinMain(
         app.window = CreateWindowExW(
             0,
             wc.lpszClassName,
-            L"vscreen 0.1",
+            L"vscreen 0.2",
             WS_OVERLAPPEDWINDOW,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
@@ -814,7 +1210,7 @@ int WINAPI wWinMain(
         if (!app.window)
             return 1;
 
-        app.CreateMenuBar();
+        app.RefreshDisplays();
 
         ShowWindow(app.window, showCommand);
         UpdateWindow(app.window);
@@ -828,13 +1224,22 @@ int WINAPI wWinMain(
 
         MSG msg{};
 
-        while (GetMessageW(&msg, nullptr, 0, 0) > 0)
+        while (GetMessageW(
+                   &msg,
+                   nullptr,
+                   0,
+                   0) > 0)
         {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
 
         return static_cast<int>(msg.wParam);
+    }
+    catch (const DxError& error)
+    {
+        ShowDxError(app.window, error.code);
+        return 1;
     }
     catch (const std::exception&)
     {
